@@ -170,6 +170,9 @@ pub struct ToolForgeOptions {
     /// force strict glibc or musl asset selection on linux
     #[schemars(extend("enum" = ["glibc", "gnu", "musl"]))]
     pub libc: Option<String>,
+    /// glob (* and ?) naming the file in a zipped github workflow artifact to install instead of the whole zip, tera templated
+    #[schemars(transform = crate::experimental::GITHUB_ACTIONS_ARTIFACTS.labels())]
+    pub artifact_file: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -186,6 +189,21 @@ pub struct ToolGithubOptions {
     pub slsa_signer_identity: Option<String>,
     /// expected oidc issuer for slsa provenance; requires slsa_signer_identity
     pub slsa_signer_issuer: Option<String>,
+    /// workflow file name or id whose successful runs are the versions, installed from their artifacts instead of releases
+    #[schemars(transform = crate::experimental::GITHUB_ACTIONS_ARTIFACTS.labels())]
+    pub workflow: Option<String>,
+    /// branch whose push runs of workflow are listed; defaults to the repository's default branch
+    #[schemars(transform = crate::experimental::GITHUB_ACTIONS_ARTIFACTS.labels())]
+    pub branch: Option<String>,
+    /// how many of the newest successful runs have their artifact names read when artifact_version_regex is set, one api request each, 1 to 100; defaults to 20
+    #[schemars(transform = crate::experimental::GITHUB_ACTIONS_ARTIFACTS.labels())]
+    pub workflow_runs: Option<IntegerOrString>,
+    /// regex matched against a run's artifact names; its first capture group, or the whole match without one, names the run's version, and every match in a run must name the same version
+    #[schemars(transform = crate::experimental::GITHUB_ACTIONS_ARTIFACTS.labels())]
+    pub artifact_version_regex: Option<String>,
+    /// tera template naming a run's version from run_number, run_id, sha, short_sha, run_date, commit_date and matched_version; defaults to the artifact_version_regex match, else the commit date as yyMM.dHH.mss
+    #[schemars(transform = crate::experimental::GITHUB_ACTIONS_ARTIFACTS.labels())]
+    pub derived_version: Option<String>,
 }
 
 #[derive(JsonSchema)]
