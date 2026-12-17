@@ -216,6 +216,7 @@ const PLATFORM_TABLES: &[PlatformTable] = &[
             "rename_exe",
             "bin_path",
             "format",
+            "artifact_file",
         ],
         local: &[(
             "url",

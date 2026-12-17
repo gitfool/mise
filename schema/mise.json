@@ -5894,6 +5894,10 @@
           "type": "string",
           "description": "force strict glibc or musl asset selection on linux",
           "enum": ["glibc", "gnu", "musl"]
+        },
+        "artifact_file": {
+          "type": "string",
+          "description": "[experimental] glob (* and ?) naming the file in a zipped github workflow artifact to install instead of the whole zip, tera templated"
         }
       }
     },
@@ -5939,6 +5943,9 @@
           },
           "format": {
             "$ref": "#/$defs/tool_forge_options/properties/format"
+          },
+          "artifact_file": {
+            "$ref": "#/$defs/tool_forge_options/properties/artifact_file"
           },
           "skills": {
             "$ref": "#/$defs/tool_options/properties/skills"
@@ -6080,6 +6087,33 @@
         "slsa_signer_issuer": {
           "type": "string",
           "description": "expected oidc issuer for slsa provenance; requires slsa_signer_identity"
+        },
+        "workflow": {
+          "type": "string",
+          "description": "[experimental] workflow file name or id whose successful runs are the versions, installed from their artifacts instead of releases"
+        },
+        "branch": {
+          "type": "string",
+          "description": "[experimental] branch whose push runs of workflow are listed; defaults to the repository's default branch"
+        },
+        "workflow_runs": {
+          "description": "[experimental] how many of the newest successful runs have their artifact names read when artifact_version_regex is set, one api request each, 1 to 100; defaults to 20",
+          "oneOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "artifact_version_regex": {
+          "type": "string",
+          "description": "[experimental] regex matched against a run's artifact names; its first capture group, or the whole match without one, names the run's version, and every match in a run must name the same version"
+        },
+        "derived_version": {
+          "type": "string",
+          "description": "[experimental] tera template naming a run's version from run_number, run_id, sha, short_sha, run_date, commit_date and matched_version; defaults to the artifact_version_regex match, else the commit date as yyMM.dHH.mss"
         }
       }
     },

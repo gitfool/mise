@@ -1,3 +1,5 @@
+mod actions;
+
 use crate::args::{BackendArg, ToolVersionType};
 use crate::backend::VersionInfo;
 use crate::backend::asset_matcher::{self, Asset, AssetPicker, ChecksumFetcher};
@@ -210,6 +212,47 @@ impl<'a> GitBackendOptions<'a> {
 
     fn version_prefix(&self) -> Option<Cow<'a, str>> {
         self.plain_str("version_prefix")
+    }
+
+    /// The workflow whose runs are this tool's versions, instead of releases.
+    fn workflow(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("workflow")
+    }
+
+    fn branch(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("branch")
+    }
+
+    /// How many of the newest successful runs have their artifact names read,
+    /// when the versions are named after them. `None` otherwise: the listing
+    /// then reads no artifacts.
+    fn artifact_runs(&self, versioning: &actions::ArtifactVersioning) -> Result<Option<u32>> {
+        if !versioning.reads_artifacts() {
+            return Ok(None);
+        }
+        let max = github::actions::MAX_ARTIFACT_RUNS;
+        let Some(value) = self.raw().get_string("workflow_runs") else {
+            return Ok(Some(github::actions::DEFAULT_ARTIFACT_RUNS));
+        };
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|runs| (1..=max).contains(runs))
+            .map(Some)
+            .ok_or_else(|| eyre::eyre!("invalid workflow_runs {value:?}: expected 1 to {max}"))
+    }
+
+    fn artifact_versioning(&self) -> Result<actions::ArtifactVersioning> {
+        actions::ArtifactVersioning::new(
+            self.plain_str("artifact_version_regex").as_deref(),
+            self.values.str("derived_version"),
+        )
+    }
+
+    /// The file in a zipped workflow artifact to install, instead of the zip.
+    fn artifact_file_for_target(&self, target: &PlatformTarget) -> Option<String> {
+        self.values
+            .platform_string_for_target("artifact_file", target)
     }
 
     /// The release tags this tool lists. An invalid `version_regex` is an
@@ -1488,7 +1531,16 @@ impl Backend for UnifiedGitBackend {
     }
 
     fn remote_version_listing_tool_option_keys(&self) -> &'static [&'static str] {
-        &["api_url", "version_prefix", "version_regex"]
+        &[
+            "api_url",
+            "artifact_version_regex",
+            "branch",
+            "derived_version",
+            "version_prefix",
+            "version_regex",
+            "workflow",
+            "workflow_runs",
+        ]
     }
 
     /// The registry baseline is read straight off the registry entry, not
@@ -1524,6 +1576,45 @@ impl Backend for UnifiedGitBackend {
         let raw_opts = config.get_tool_opts_with_overrides(&self.ba).await?;
         let opts = self.options(&raw_opts);
         let api_url = opts.api_url();
+
+        if let Some(workflow) = opts.workflow() {
+            Settings::get()
+                .ensure_experimental(mise_config::experimental::GITHUB_ACTIONS_ARTIFACTS.what)?;
+            let versioning = opts.artifact_versioning()?;
+            let builds = github::actions::list_artifact_builds(
+                &api_url,
+                &repo,
+                &workflow,
+                opts.branch().as_deref(),
+                opts.artifact_runs(&versioning)?,
+            )
+            .await?;
+            let versions = actions::list_versions(&builds, &versioning)?;
+            let branch = opts.branch();
+            let branch = branch.as_deref().unwrap_or("the default branch");
+            if builds.is_empty() {
+                match opts.artifact_runs(&versioning)? {
+                    Some(runs) => bail!(
+                        "none of the {runs} newest successful push runs of {workflow} on \
+                         {branch} in {repo} has unexpired artifacts; raise workflow_runs to \
+                         read more"
+                    ),
+                    None => bail!(
+                        "{workflow} in {repo} has no successful push run on {branch} among \
+                         its newest runs"
+                    ),
+                }
+            }
+            if versions.is_empty() {
+                bail!(
+                    "artifact_version_regex matches no artifact of the {} newest successful \
+                     runs of {workflow} in {repo}; raise workflow_runs to read more",
+                    builds.len()
+                );
+            }
+            return Ok(versions);
+        }
+
         let tags = opts.tag_filter()?;
 
         // A tool with a `url` option never selects an asset, so its releases
@@ -1619,6 +1710,12 @@ impl Backend for UnifiedGitBackend {
         let raw_opts = config.get_tool_opts_with_overrides(&self.ba).await?;
         let opts = self.options(&raw_opts);
         let api_url = opts.api_url();
+
+        // Workflow runs have no `/releases/latest`; the newest listed run is latest.
+        if opts.workflow().is_some() {
+            return Ok(None);
+        }
+
         let tags = opts.tag_filter()?;
 
         // When `prerelease = true`, skip the `/releases/latest` shortcut
@@ -1702,6 +1799,9 @@ impl Backend for UnifiedGitBackend {
         let repo = self.repo();
         let raw_opts = config.get_tool_opts_with_overrides(&self.ba).await?;
         let opts = self.options(&raw_opts);
+        if opts.workflow().is_some() {
+            return Ok(None);
+        }
         let api_url = opts.api_url();
         let version_prefix = opts.version_prefix();
         let tags = opts.tag_filter()?;
@@ -1745,6 +1845,11 @@ impl Backend for UnifiedGitBackend {
         // entry's, which a later entry of the same tool must not inherit
         let raw_opts = tv.request.options();
         let opts = self.options(&raw_opts);
+        if let Some(workflow) = opts.workflow() {
+            self.install_workflow_artifact(ctx, &mut tv, &opts, &repo, &workflow)
+                .await?;
+            return Ok(tv);
+        }
         let current_target = PlatformTarget::from_current();
         let additional_patterns = opts.additional_asset_patterns_for_target(&current_target);
 
@@ -2793,6 +2898,138 @@ impl UnifiedGitBackend {
     }
 
     /// Downloads and installs the asset
+    /// Installs `tv` from an artifact of the run of `workflow` that is `tv`'s
+    /// version, picked from the run's artifacts as an asset from a release.
+    async fn install_workflow_artifact(
+        &self,
+        ctx: &InstallContext,
+        tv: &mut ToolVersion,
+        opts: &GitBackendOptions<'_>,
+        repo: &str,
+        workflow: &str,
+    ) -> Result<()> {
+        Settings::get()
+            .ensure_experimental(mise_config::experimental::GITHUB_ACTIONS_ARTIFACTS.what)?;
+        let api_url = opts.api_url();
+        let versioning = opts.artifact_versioning()?;
+        let builds = github::actions::list_artifact_builds(
+            &api_url,
+            repo,
+            workflow,
+            opts.branch().as_deref(),
+            opts.artifact_runs(&versioning)?,
+        )
+        .await?;
+        let build = actions::find_build(&builds, &versioning, &tv.version)?.ok_or_else(|| {
+            eyre::eyre!(
+                "no recent successful run of {workflow} in {repo} is version {}. \
+                 Run `mise ls-remote {}` to list the versions it has",
+                tv.version,
+                self.ba()
+            )
+        })?;
+
+        let artifacts = match &build.artifacts {
+            Some(artifacts) => artifacts.clone(),
+            None => github::actions::list_run_artifacts(&api_url, repo, build.run.id).await?,
+        };
+        if artifacts.is_empty() {
+            bail!(
+                "run {} of {workflow} ({}) has no unexpired artifacts",
+                build.run.run_number,
+                build.run.html_url
+            );
+        }
+        let target = PlatformTarget::from_current();
+        let names: Vec<String> = artifacts.iter().map(|a| a.name.clone()).collect();
+        let artifact = if let Some(pattern) = opts.asset_pattern_for_target(&target) {
+            let pattern = template_string_for_target(&pattern, tv, &target);
+            self.pick_by_pattern(&artifacts, &pattern, |a| a.name.as_str())
+                .ok_or_else(|| {
+                    eyre::eyre!(
+                        "No matching artifact found for pattern: {pattern}\nAvailable artifacts: {}",
+                        Self::format_asset_list(names.iter())
+                    )
+                })?
+        } else {
+            let name = asset_matcher::AssetMatcher::new()
+                .for_tool_target(&target, opts.libc()?)
+                .with_no_app(opts.no_app_for_target(&target))
+                .with_preferred_name(self.preferred_asset_name())
+                .with_matching(opts.matching().unwrap_or_default())
+                .with_matching_regex(opts.matching_regex().unwrap_or_default())
+                .pick_from(&names)?
+                .name;
+            artifacts
+                .iter()
+                .find(|a| a.name == name)
+                .ok_or_else(|| eyre::eyre!("Auto-detected artifact not found: {name}"))?
+        };
+        debug!(
+            "installing {} from artifact {} ({}) of run {} at {}",
+            tv.style(),
+            artifact.name,
+            artifact.id,
+            build.run.run_number,
+            build.run.head_sha
+        );
+
+        let filename = artifact.name.clone();
+        ensure_plain_asset_name(&filename)?;
+        let file_path = tv.download_path().join(&filename);
+        let url = artifact.archive_download_url.clone();
+        let platform_key = self.get_platform_key();
+        let pinned = pinned_checksum(tv, &platform_key, opts.raw());
+        let platform_info = tv.lock_platforms.entry(platform_key).or_default();
+        platform_info.url = Some(lock_url(&url));
+        if platform_info.checksum.is_none() {
+            platform_info.checksum = artifact.digest.clone();
+        }
+        let headers = self.forge_headers(&url, &api_url)?;
+        ctx.pr.set_message(format!("download {filename}"));
+        HTTP.download_file_linked(
+            &url,
+            &file_path,
+            &headers,
+            pinned.or_else(|| artifact.digest.clone()).as_deref(),
+            Some(ctx.pr.as_ref()),
+        )
+        .await
+        .map_err(|err| match actions::http_status(&err) {
+            Some(401) => err.wrap_err(
+                "GitHub serves workflow artifacts only with a token, even from a public \
+                 repository. Set GITHUB_TOKEN, or github.credential_command such as \
+                 \"gh auth token\": see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            ),
+            Some(410) => err.wrap_err(format!(
+                "artifact {filename} of run {} has expired",
+                build.run.html_url
+            )),
+            _ => err,
+        })?;
+
+        ctx.pr.next_operation();
+        verify_artifact(tv, &file_path, opts.raw(), Some(ctx.pr.as_ref()))?;
+        self.verify_checksum(ctx, tv, &file_path)?;
+
+        ctx.pr.next_operation();
+        let artifact_file = opts
+            .artifact_file_for_target(&target)
+            .map(|pattern| template_string_for_target(&pattern, tv, &target));
+        let file_path = actions::install_file(&file_path, artifact_file.as_deref())?;
+        install_artifact(
+            tv,
+            &file_path,
+            opts.raw(),
+            ArchiveLayout::Guessed,
+            Some(ctx.pr.as_ref()),
+        )?;
+        if let Some(bins) = opts.filter_bins() {
+            self.create_symlink_bin_dir(tv, bins)?;
+        }
+        Ok(())
+    }
+
     async fn download_and_install(
         &self,
         ctx: &InstallContext,

@@ -60,6 +60,8 @@ experimental! {
     DAEMONS = "mise daemons", revisit "2027.12.0";
     /// `[deps]`.
     DEPS = "deps", revisit "2027.3.0";
+    /// `workflow` and the options that go with it on `github:` tools.
+    GITHUB_ACTIONS_ARTIFACTS = "github actions artifacts", revisit "2027.12.0";
     /// `[packages]` and a task's `packages`.
     PACKAGES = "native packages", revisit "2027.12.0";
     /// `[oci]`.

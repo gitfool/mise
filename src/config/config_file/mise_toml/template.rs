@@ -357,6 +357,9 @@ impl MiseToml {
         defer_os_arch: bool,
     ) -> eyre::Result<()> {
         match value {
+            // Rendered for each workflow run, with the run's values, when the
+            // github backend lists versions.
+            toml::Value::String(_) if key == Some("derived_version") => {}
             toml::Value::String(s) => {
                 let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));
                 *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
