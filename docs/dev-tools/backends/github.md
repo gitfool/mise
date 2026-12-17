@@ -5,8 +5,9 @@ description: "Install prebuilt tools from GitHub releases, with the asset option
 # github backend
 
 The `github` backend installs a tool from the files attached to a GitHub
-repository's releases. mise picks the asset for your OS and architecture,
-verifies it, and extracts it. The [gitlab](/dev-tools/backends/gitlab.html) and
+repository's releases, or from the builds its workflows upload as
+[artifacts](#workflow-artifacts). mise picks the asset for your OS and
+architecture, verifies it, and extracts it. The [gitlab](/dev-tools/backends/gitlab.html) and
 [forgejo](/dev-tools/backends/forgejo.html) backends share this implementation
 and accept the options on this page.
 
@@ -98,29 +99,32 @@ such as `postinstall` and `os`, are described in
 [tool options](/dev-tools/tool-options.html). Any other option
 [fails the install](/dev-tools/tool-options.html#unknown-options).
 
-| Option                                                                                       | Use it to                                                          |
-| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| [`asset_pattern`](#asset-pattern)                                                            | Name the asset to download                                         |
-| [`matching`](#matching), [`matching_regex`](#matching-regex)                                 | Narrow the assets that autodetection chooses from                  |
-| [`no_app`](#no-app)                                                                          | Prefer a command-line archive over a macOS `.app` bundle           |
-| [`libc`](#libc)                                                                              | Choose the glibc or musl build on Linux                            |
-| [`additional_asset_patterns`](#additional-asset-patterns)                                    | Extract more archives from the same release into the install       |
-| [`version_prefix`](#version-prefix)                                                          | Read versions from tags with a prefix other than `v`               |
-| [`version_regex`](#version-regex)                                                            | List only the release tags that match a pattern                    |
-| [`prerelease`](#prerelease)                                                                  | Include prereleases                                                |
-| [`version_order`](#version-order)                                                            | Order versions by semantic version or publication date             |
-| [`url`](#platform-specific-urls)                                                             | Download a URL instead of a release asset on one platform          |
-| [`format`](#format)                                                                          | Set the archive format                                             |
-| [`strip_components`](#strip-components)                                                      | Remove leading directories when extracting                         |
-| [`bin_path`](#bin-path)                                                                      | Name the directory that holds the executables                      |
-| [`bin`](#bin)                                                                                | Name a single-file download                                        |
-| [`rename_exe`](#rename-exe)                                                                  | Rename executables extracted from an archive                       |
-| [`filter_bins`](#filter-bins)                                                                | Put only some executables on `PATH`                                |
-| [`checksum`](#checksum), [`size`](#size)                                                     | Pin the artifact's digest and size                                 |
-| [`github_attestations`](#github-attestations)                                                | Skip GitHub artifact attestation checks for one tool (GitHub only) |
-| [`attestations_since`](#attestations-since)                                                  | Require attestations from a version on (GitHub only)               |
-| [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                               |
-| [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                 |
+| Option                                                                                                                        | Use it to                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [`asset_pattern`](#asset-pattern)                                                                                             | Name the asset to download                                                |
+| [`matching`](#matching), [`matching_regex`](#matching-regex)                                                                  | Narrow the assets that autodetection chooses from                         |
+| [`no_app`](#no-app)                                                                                                           | Prefer a command-line archive over a macOS `.app` bundle                  |
+| [`libc`](#libc)                                                                                                               | Choose the glibc or musl build on Linux                                   |
+| [`additional_asset_patterns`](#additional-asset-patterns)                                                                     | Extract more archives from the same release into the install              |
+| [`version_prefix`](#version-prefix)                                                                                           | Read versions from tags with a prefix other than `v`                      |
+| [`version_regex`](#version-regex)                                                                                             | List only the release tags that match a pattern                           |
+| [`prerelease`](#prerelease)                                                                                                   | Include prereleases                                                       |
+| [`version_order`](#version-order)                                                                                             | Order versions by semantic version or publication date                    |
+| [`url`](#platform-specific-urls)                                                                                              | Download a URL instead of a release asset on one platform                 |
+| [`format`](#format)                                                                                                           | Set the archive format                                                    |
+| [`strip_components`](#strip-components)                                                                                       | Remove leading directories when extracting                                |
+| [`bin_path`](#bin-path)                                                                                                       | Name the directory that holds the executables                             |
+| [`bin`](#bin)                                                                                                                 | Name a single-file download                                               |
+| [`rename_exe`](#rename-exe)                                                                                                   | Rename executables extracted from an archive                              |
+| [`filter_bins`](#filter-bins)                                                                                                 | Put only some executables on `PATH`                                       |
+| [`checksum`](#checksum), [`size`](#size)                                                                                      | Pin the artifact's digest and size                                        |
+| [`github_attestations`](#github-attestations)                                                                                 | Skip GitHub artifact attestation checks for one tool (GitHub only)        |
+| [`attestations_since`](#attestations-since)                                                                                   | Require attestations from a version on (GitHub only)                      |
+| [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer)                                  | Verify SLSA provenance (GitHub only)                                      |
+| [`api_url`](#api-url)                                                                                                         | Use GitHub Enterprise Server or another forge host                        |
+| [`workflow`, `branch`](#workflow-artifacts)                                                                                   | Install builds from workflow artifacts instead of releases (experimental) |
+| [`derived_version`](#derived-version), [`artifact_version_regex`](#artifact-version-regex), [`workflow_runs`](#workflow-runs) | Name the versions of workflow builds                                      |
+| [`artifact_file`](#artifact-file)                                                                                             | Pick the file to install from a zipped workflow artifact                  |
 
 ### Selecting assets
 
@@ -737,6 +741,139 @@ binary's name is part of another's, use `matching_regex` with an anchor, such as
 Two entries for the same `github:owner/repo` with different `matching` values do
 not work: mise treats them as one tool, uses the first entry's options, and
 never installs the other binary.
+
+## Installing from workflow artifacts <Badge type="warning" text="experimental" /> {#workflow-artifacts}
+
+Some projects release rarely but build on every push, and upload each build as
+a GitHub Actions workflow artifact. Set `workflow` to install those builds
+instead of releases: each successful run of the workflow is a version, and mise
+installs the artifact for your platform from that run.
+
+::: warning Experimental
+Workflow artifacts need `experimental = true`, and the options below may change.
+:::
+
+```toml
+[tools."github:owner/tool"]
+version = "latest"
+workflow = "build.yml"
+branch = "main"
+asset_pattern = "tool-*-linux-x64.tar.gz"
+```
+
+mise lists the newest 100 runs of `workflow` and keeps those that succeeded on
+a push to `branch` in the repository itself, so a pull request from a fork
+never counts. `branch` defaults to the repository's default branch. Versions
+are ordered by run number, newest last, and
+[`minimum_release_age`](/configuration/settings.html#minimum_release_age)
+applies to each run's creation date as it does to a release's. A nightly build
+is younger than the default cutoff of a day, so set
+`minimum_release_age = "0s"` on the tool, or pass
+`--minimum-release-age 0s` once, to install the newest build.
+
+GitHub serves workflow artifacts only with a token, even from a public
+repository. See [GitHub tokens](/dev-tools/github-tokens.html); with the GitHub
+CLI signed in, `[settings.github] credential_command = "gh auth token"` in your
+global config is enough.
+
+Listing costs one API request, and installing costs two: the run's artifact
+list and the download. Listings are cached like release listings.
+
+### Naming versions {#workflow-versions}
+
+A run's version is derived from the run. By default it is the head commit's
+date as `yyMM.dHH.mss`, so a commit made at 2026-12-12T18:52:58Z is version
+`2612.1218.5258`. Versions like these sort by date, and a prefix such as
+`2612` matches the builds of December 2026.
+
+#### `derived_version` {#derived-version}
+
+A [Tera template](/templates.html) that names each run's version. It can use
+`run_number`, `run_id`, `sha`, `short_sha` (7 characters), `run_date`,
+`commit_date` and `matched_version` (see below), and every filter and function
+of mise's templates:
+
+<!-- schema: skip -->
+
+```toml
+derived_version = '{{ run_number }}-{{ short_sha }}'
+derived_version = '{{ commit_date | date(format="%Y%m%d.%H%M%S") }}'
+```
+
+When the version reads `commit_date`, mise warns if a newer run built a commit
+dated before the run listed before it. Versions still follow the run order.
+
+#### `artifact_version_regex` {#artifact-version-regex}
+
+Takes the version from the run's artifact names, for a project that already
+puts one there. Its first capture group, or the whole match without one, is
+the version, and `derived_version` receives it as `matched_version`:
+
+```toml
+[tools."github:owner/tool"]
+version = "latest"
+workflow = "build.yml"
+artifact_version_regex = '^tool-([0-9]+\.[0-9]+\.[0-9]+-[0-9]+-[0-9a-f]+)-'
+asset_pattern = "tool-{{ version }}-linux-x64.tar.gz"
+```
+
+Anchor the pattern so it matches only the main build. Every artifact of a run
+that the pattern matches must name the same version, and listing fails with
+the artifacts it matched otherwise, so a pattern that also catches an
+`extras` or `debug` build is caught at once. A run whose artifacts the pattern
+does not match is left out.
+
+Naming versions this way reads each run's artifact names: one request per run,
+the first time mise sees the run, for the newest `workflow_runs` successful
+runs.
+
+#### `workflow_runs` {#workflow-runs}
+
+How many of the newest successful runs `artifact_version_regex` reads, from 1
+to 100. The default is 20. Raise it when `minimum_release_age` hides every
+build that 20 runs reach.
+
+### Picking the artifact {#workflow-assets}
+
+mise picks a run's artifact as it picks a release asset: with
+[`asset_pattern`](#asset-pattern), or with autodetection and
+[`matching`](#matching). An artifact uploaded with `archive: false` is the
+uploaded file. Otherwise GitHub serves a zip of the upload: mise installs the
+zip as an archive, or the archive inside it when the zip holds only one.
+
+#### `artifact_file` {#artifact-file}
+
+A glob, with `*` and `?`, naming the file to install from a zipped artifact
+that holds several. It can be set per platform:
+
+```toml
+[tools."github:owner/tool"]
+version = "latest"
+workflow = "build.yml"
+asset_pattern = "tool-{{ os() }}-{{ arch() }}"
+
+[tools."github:owner/tool".platforms]
+linux-x64 = { artifact_file = "tool-linux-x64.tar.gz" }
+windows-x64 = { artifact_file = "tool-windows-x64.zip" }
+```
+
+### Lockfiles and verification {#workflow-lockfiles}
+
+mise checks each download against the digest GitHub records for the artifact.
+[`mise lock`](/dev-tools/mise-lock.html) records each platform's artifact and
+digest from the run's artifact list, without downloading. A locked install
+downloads that artifact and lists no runs, so it keeps working after the run
+drops out of the newest 100, until the artifact expires. GitHub keeps
+artifacts for 90 days unless the project sets a shorter time; an install whose
+artifact has expired or been deleted fails and asks you to run `mise lock` or
+`mise upgrade`.
+
+mise verifies [GitHub artifact attestations](#github-attestations) for
+artifacts too. A project attests either the artifact as uploaded or the file it
+built before the upload zipped it, so mise looks up the download and then the
+file it installs from the download. An artifact without attestations installs
+unchecked, unless the lockfile or [`attestations_since`](#attestations-since)
+requires them. SLSA provenance is not checked for artifacts.
 
 ## GitHub Enterprise Server {#self-hosted-github}
 
