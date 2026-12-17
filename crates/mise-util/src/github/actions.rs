@@ -71,15 +71,13 @@ pub struct WorkflowArtifact {
     pub digest: Option<String>,
 }
 
-/// A successful run of a workflow, with its artifacts that have not expired
-/// when they were read. A listing reads them only when versions are named
-/// after them, and an install reads the run's own.
+/// A successful run of a workflow. `artifact_names` are the names of its
+/// artifacts, read only when versions are named after them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactBuild {
     pub run: WorkflowRun,
-    pub artifacts: Option<Vec<WorkflowArtifact>>,
+    pub artifact_names: Option<Vec<String>>,
 }
-
 #[derive(Deserialize)]
 struct RunsPage {
     workflow_runs: Vec<WorkflowRun>,
@@ -116,9 +114,10 @@ static BUILDS_CACHE: Lazy<RwLock<HashMap<String, CacheManager<Vec<ArtifactBuild>
 
 /// The successful push runs of `workflow` on `branch` among its newest runs,
 /// newest first. `branch` defaults to the repository's default branch. With
-/// `artifact_runs`, only that many of them are kept, with their artifacts,
-/// and a run whose artifacts have all expired is left out: one request a
-/// run. Without it, the listing is one request. Cached like a release listing.
+/// `artifact_runs`, only that many of them are kept, with their artifact
+/// names, and a run without artifacts is left out. Cached like a release
+/// listing: the runs page is one request, and the names of a run's artifacts
+/// cost one the first time that run is read.
 pub async fn list_artifact_builds(
     api_url: &str,
     repo: &str,
@@ -181,44 +180,91 @@ async fn fetch_artifact_builds(
         return Ok(runs
             .map(|run| ArtifactBuild {
                 run,
-                artifacts: None,
+                artifact_names: None,
             })
             .collect());
     };
     let builds = try_join_all(runs.take(artifact_runs as usize).map(|run| async move {
-        let artifacts = list_run_artifacts(api_url, repo, run.id).await?;
+        let names = run_artifact_names(api_url, repo, run.id).await?;
         Ok::<_, eyre::Report>(ArtifactBuild {
             run,
-            artifacts: Some(artifacts),
+            artifact_names: Some(names),
         })
     }))
     .await?;
     Ok(builds
         .into_iter()
-        .filter(|build| build.artifacts.as_ref().is_some_and(|a| !a.is_empty()))
+        .filter(|build| build.artifact_names.as_ref().is_some_and(|n| !n.is_empty()))
         .collect())
 }
 
-/// The artifacts of the run `run_id` that have not expired.
+/// Where a run's cached data lives. Keyed by the API too, as a run id is only
+/// unique on one host.
+fn run_cache_path(api_url: &str, repo: &str, run_id: u64, what: &str) -> std::path::PathBuf {
+    cache_dir().join(format!(
+        "{}-run-{run_id}-{what}-{}.msgpack.z",
+        repo.to_kebab_case(),
+        crate::hash::hash_to_str(&(api_url, repo))
+    ))
+}
+
+/// The names of the run's artifacts. A run's artifacts keep their names, even
+/// when they expire or a re-run uploads them again, so the names are cached
+/// for good and read once per run.
+async fn run_artifact_names(api_url: &str, repo: &str, run_id: u64) -> Result<Vec<String>> {
+    let cache: CacheManager<Vec<String>> =
+        CacheManagerBuilder::new(run_cache_path(api_url, repo, run_id, "artifact-names")).build();
+    Ok(cache
+        .get_or_try_init_async(async || {
+            let artifacts = list_run_artifacts(api_url, repo, run_id).await?;
+            Ok(artifacts
+                .into_iter()
+                .map(|artifact| artifact.name)
+                .collect())
+        })
+        .await?
+        .clone())
+}
+
+/// The artifacts of the run `run_id` that have not expired. Cached like a
+/// release listing, so `mise lock` reads them once for every platform.
 pub async fn list_run_artifacts(
     api_url: &str,
     repo: &str,
     run_id: u64,
 ) -> Result<Vec<WorkflowArtifact>> {
-    let url = format!(
-        "{api_url}/repos/{repo}/actions/runs/{run_id}/artifacts?per_page={ARTIFACTS_PER_PAGE}"
-    );
-    let headers = get_headers(&url, api_url)?;
-    let page: ArtifactsPage = crate::http::HTTP_FETCH
-        .json_with_headers(url, &headers)
-        .await?;
-    Ok(page
-        .artifacts
-        .into_iter()
-        .filter(|artifact| !artifact.expired)
-        .collect())
+    let cache: CacheManager<Vec<WorkflowArtifact>> =
+        CacheManagerBuilder::new(run_cache_path(api_url, repo, run_id, "artifacts"))
+            .with_fresh_duration(crate::network::fetch_remote_versions_cache(&Settings::get()))
+            .build();
+    Ok(cache
+        .get_or_try_init_async(async || {
+            let url = format!(
+                "{api_url}/repos/{repo}/actions/runs/{run_id}/artifacts?per_page={ARTIFACTS_PER_PAGE}"
+            );
+            let headers = get_headers(&url, api_url)?;
+            let page: ArtifactsPage = crate::http::HTTP_FETCH
+                .json_with_headers(url, &headers)
+                .await?;
+            Ok(page
+                .artifacts
+                .into_iter()
+                .filter(|artifact| !artifact.expired)
+                .collect())
+        })
+        .await?
+        .clone())
 }
 
+/// The artifact `artifact_id`, read fresh: an install pinned to it by a
+/// lockfile needs to know whether it still exists and has not expired.
+pub async fn get_artifact(api_url: &str, repo: &str, artifact_id: u64) -> Result<WorkflowArtifact> {
+    let url = format!("{api_url}/repos/{repo}/actions/artifacts/{artifact_id}");
+    let headers = get_headers(&url, api_url)?;
+    crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await
+}
 async fn default_branch(api_url: &str, repo: &str) -> Result<String> {
     let url = format!("{api_url}/repos/{repo}");
     let headers = get_headers(&url, api_url)?;
