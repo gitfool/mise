@@ -84,14 +84,14 @@ impl ArtifactVersioning {
 /// same version, or the regex is too loose to tell which build is which.
 fn matched_version(regex: &Regex, build: &ArtifactBuild) -> Result<Option<String>> {
     let mut named: BTreeMap<&str, &str> = BTreeMap::new();
-    for artifact in build.artifacts.iter().flatten() {
-        let Some(captures) = regex.captures(&artifact.name) else {
+    for name in build.artifact_names.iter().flatten() {
+        let Some(captures) = regex.captures(name) else {
             continue;
         };
         let Some(version) = captures.get(1).or_else(|| captures.get(0)) else {
             continue;
         };
-        named.entry(version.as_str()).or_insert(&artifact.name);
+        named.entry(version.as_str()).or_insert(name);
     }
     if named.len() > 1 {
         let found = named
@@ -300,6 +300,19 @@ pub(super) fn install_file(download: &Path, inner: Option<&str>) -> Result<PathB
     Ok(dest)
 }
 
+/// The id of the artifact a lockfile `url` downloads, when the URL is an
+/// artifact download of `repo` on `api_url`. Any other URL is not trusted as
+/// one, so the token for `api_url` is never sent elsewhere for it.
+pub(super) fn locked_artifact_id(url: &str, api_url: &str, repo: &str) -> Option<u64> {
+    let prefix = format!(
+        "{}/repos/{repo}/actions/artifacts/",
+        api_url.trim_end_matches('/')
+    );
+    let rest = url.strip_prefix(&prefix)?;
+    let id = rest.strip_suffix("/zip")?;
+    id.parse().ok()
+}
+
 /// The HTTP status a failed download got, wherever in `err`'s chain it is.
 /// The download error can reach here as text only, so its message is read
 /// too, as `crate::http::error_code` does.
@@ -343,7 +356,7 @@ fn pick_file(files: &[String], pattern: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::actions::{HeadCommit, RunRepository, WorkflowArtifact, WorkflowRun};
+    use crate::github::actions::{HeadCommit, RunRepository, WorkflowRun};
 
     fn build(run_number: u64, names: &[&str]) -> ArtifactBuild {
         ArtifactBuild {
@@ -365,21 +378,7 @@ mod tests {
                     timestamp: Some(format!("2026-02-03T04:05:{:02}Z", run_number % 60)),
                 }),
             },
-            artifacts: Some(
-                names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| WorkflowArtifact {
-                        id: run_number * 100 + i as u64,
-                        name: (*name).into(),
-                        size_in_bytes: 1,
-                        archive_download_url: "https://api.github.com/x/zip".into(),
-                        expired: false,
-                        expires_at: None,
-                        digest: None,
-                    })
-                    .collect(),
-            ),
+            artifact_names: Some(names.iter().map(|name| name.to_string()).collect()),
         }
     }
 
@@ -410,7 +409,7 @@ mod tests {
     #[test]
     fn without_a_regex_no_artifacts_are_needed() {
         let mut unread = build(12, &[]);
-        unread.artifacts = None;
+        unread.artifact_names = None;
         assert_eq!(
             versions(vec![unread], None, None).unwrap(),
             ["2602.304.512"]
@@ -593,6 +592,18 @@ mod tests {
             std::io::Write::write_all(&mut zip, name.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn a_locked_url_names_its_artifact() {
+        let api = "https://api.github.com";
+        let url = "https://api.github.com/repos/owner/tool/actions/artifacts/123/zip";
+        assert_eq!(locked_artifact_id(url, api, "owner/tool"), Some(123));
+        assert_eq!(locked_artifact_id(url, api, "owner/other"), None);
+        let elsewhere = "https://example.com/repos/owner/tool/actions/artifacts/123/zip";
+        assert_eq!(locked_artifact_id(elsewhere, api, "owner/tool"), None);
+        let not_a_download = "https://api.github.com/repos/owner/tool/actions/artifacts/123";
+        assert_eq!(locked_artifact_id(not_a_download, api, "owner/tool"), None);
     }
 
     #[test]

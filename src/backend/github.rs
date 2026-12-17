@@ -496,6 +496,21 @@ impl<'a> GitBackendOptions<'a> {
         if let Some(value) = self.direct_url_for_target(target) {
             result.insert("url".to_string(), value);
         }
+        // A workflow tool's versions and artifacts come from these, so an
+        // entry locked from releases or another naming is not reused.
+        for key in [
+            "workflow",
+            "branch",
+            "artifact_version_regex",
+            "derived_version",
+        ] {
+            if let Some(value) = self.values.str(key) {
+                result.insert(key.to_string(), value.to_string());
+            }
+        }
+        if let Some(value) = self.artifact_file_for_target(target) {
+            result.insert("artifact_file".to_string(), value);
+        }
         if self.no_app_for_target(target) {
             result.insert("no_app".to_string(), "true".to_string());
         }
@@ -2076,6 +2091,19 @@ impl Backend for UnifiedGitBackend {
         let raw_opts = tv.request.options();
         let opts = self.options(&raw_opts);
 
+        // A workflow artifact's digest comes with the run's artifact list, so
+        // every platform is locked from one request, with no download.
+        if let Some(workflow) = opts.workflow() {
+            let (_, artifact) = self
+                .select_workflow_artifact(tv, &opts, &repo, &workflow, target)
+                .await?;
+            return Ok(PlatformInfo {
+                url: Some(lock_url(&artifact.archive_download_url)),
+                checksum: artifact.digest,
+                ..Default::default()
+            });
+        }
+
         // Fail closed on an invalid `matching_regex` instead of writing an empty
         // entry. The `Err` arm below intentionally swallows resolution failures so a
         // platform with no matching asset is skipped rather than failing the whole
@@ -2898,16 +2926,19 @@ impl UnifiedGitBackend {
     }
 
     /// Downloads and installs the asset
-    /// Installs `tv` from an artifact of the run of `workflow` that is `tv`'s
-    /// version, picked from the run's artifacts as an asset from a release.
-    async fn install_workflow_artifact(
+    /// The run of `workflow` that is `tv`'s version and its artifact for
+    /// `target`, picked as an asset is picked from a release.
+    async fn select_workflow_artifact(
         &self,
-        ctx: &InstallContext,
-        tv: &mut ToolVersion,
+        tv: &ToolVersion,
         opts: &GitBackendOptions<'_>,
         repo: &str,
         workflow: &str,
-    ) -> Result<()> {
+        target: &PlatformTarget,
+    ) -> Result<(
+        github::actions::WorkflowRun,
+        github::actions::WorkflowArtifact,
+    )> {
         Settings::get()
             .ensure_experimental(mise_config::experimental::GITHUB_ACTIONS_ARTIFACTS.what)?;
         let api_url = opts.api_url();
@@ -2928,11 +2959,7 @@ impl UnifiedGitBackend {
                 self.ba()
             )
         })?;
-
-        let artifacts = match &build.artifacts {
-            Some(artifacts) => artifacts.clone(),
-            None => github::actions::list_run_artifacts(&api_url, repo, build.run.id).await?,
-        };
+        let artifacts = github::actions::list_run_artifacts(&api_url, repo, build.run.id).await?;
         if artifacts.is_empty() {
             bail!(
                 "run {} of {workflow} ({}) has no unexpired artifacts",
@@ -2940,21 +2967,21 @@ impl UnifiedGitBackend {
                 build.run.html_url
             );
         }
-        let target = PlatformTarget::from_current();
         let names: Vec<String> = artifacts.iter().map(|a| a.name.clone()).collect();
-        let artifact = if let Some(pattern) = opts.asset_pattern_for_target(&target) {
-            let pattern = template_string_for_target(&pattern, tv, &target);
-            self.pick_by_pattern(&artifacts, &pattern, |a| a.name.as_str())
+        let artifact = if let Some(pattern) = opts.asset_pattern_for_target(target) {
+            let pattern = template_string_for_target(&pattern, tv, target);
+            self.pick_by_pattern(artifacts.iter(), &pattern, |a| a.name.as_str())
                 .ok_or_else(|| {
                     eyre::eyre!(
                         "No matching artifact found for pattern: {pattern}\nAvailable artifacts: {}",
                         Self::format_asset_list(names.iter())
                     )
                 })?
+                .clone()
         } else {
             let name = asset_matcher::AssetMatcher::new()
-                .for_tool_target(&target, opts.libc()?)
-                .with_no_app(opts.no_app_for_target(&target))
+                .for_tool_target(target, opts.libc()?)
+                .with_no_app(opts.no_app_for_target(target))
                 .with_preferred_name(self.preferred_asset_name())
                 .with_matching(opts.matching().unwrap_or_default())
                 .with_matching_regex(opts.matching_regex().unwrap_or_default())
@@ -2964,21 +2991,80 @@ impl UnifiedGitBackend {
                 .iter()
                 .find(|a| a.name == name)
                 .ok_or_else(|| eyre::eyre!("Auto-detected artifact not found: {name}"))?
+                .clone()
+        };
+        Ok((build.run.clone(), artifact))
+    }
+
+    /// Installs `tv` from an artifact of the run of `workflow` that is `tv`'s
+    /// version. A lockfile entry pins the artifact itself, so a locked install
+    /// reads that artifact and lists no runs: a version older than the runs
+    /// mise lists still installs, until its artifact expires.
+    async fn install_workflow_artifact(
+        &self,
+        ctx: &InstallContext,
+        tv: &mut ToolVersion,
+        opts: &GitBackendOptions<'_>,
+        repo: &str,
+        workflow: &str,
+    ) -> Result<()> {
+        Settings::get()
+            .ensure_experimental(mise_config::experimental::GITHUB_ACTIONS_ARTIFACTS.what)?;
+        let api_url = opts.api_url();
+        let target = PlatformTarget::from_current();
+        let platform_key = self.get_platform_key();
+        let locked_id = tv
+            .lock_platforms
+            .get(&platform_key)
+            .and_then(|platform| platform.url.as_deref())
+            .and_then(|url| actions::locked_artifact_id(url, &api_url, repo));
+        let (origin, artifact) = match locked_id {
+            Some(id) => {
+                let artifact = github::actions::get_artifact(&api_url, repo, id)
+                    .await
+                    .wrap_err_with(|| {
+                        format!(
+                            "the artifact mise.lock pins for {} on {platform_key} is gone; \
+                             run `mise lock` or `mise upgrade` to pick a newer build",
+                            tv.style()
+                        )
+                    })?;
+                if artifact.expired {
+                    bail!(
+                        "the artifact mise.lock pins for {} on {platform_key} ({}) expired{}; \
+                         run `mise lock` or `mise upgrade` to pick a newer build",
+                        tv.style(),
+                        artifact.name,
+                        artifact
+                            .expires_at
+                            .as_deref()
+                            .map(|at| format!(" at {at}"))
+                            .unwrap_or_default()
+                    );
+                }
+                (format!("artifact {id} pinned by mise.lock"), artifact)
+            }
+            None => {
+                let (run, artifact) = self
+                    .select_workflow_artifact(tv, opts, repo, workflow, &target)
+                    .await?;
+                (
+                    format!("run {} at {}", run.html_url, run.head_sha),
+                    artifact,
+                )
+            }
         };
         debug!(
-            "installing {} from artifact {} ({}) of run {} at {}",
+            "installing {} from artifact {} ({}) of {origin}",
             tv.style(),
             artifact.name,
             artifact.id,
-            build.run.run_number,
-            build.run.head_sha
         );
 
         let filename = artifact.name.clone();
         ensure_plain_asset_name(&filename)?;
         let file_path = tv.download_path().join(&filename);
         let url = artifact.archive_download_url.clone();
-        let platform_key = self.get_platform_key();
         let pinned = pinned_checksum(tv, &platform_key, opts.raw());
         let platform_info = tv.lock_platforms.entry(platform_key).or_default();
         platform_info.url = Some(lock_url(&url));
@@ -3001,10 +3087,7 @@ impl UnifiedGitBackend {
                  repository. Set GITHUB_TOKEN, or github.credential_command such as \
                  \"gh auth token\": see https://mise.jdx.dev/dev-tools/github-tokens.html",
             ),
-            Some(410) => err.wrap_err(format!(
-                "artifact {filename} of run {} has expired",
-                build.run.html_url
-            )),
+            Some(410) => err.wrap_err(format!("artifact {filename} of {origin} has expired")),
             _ => err,
         })?;
 
@@ -3029,7 +3112,6 @@ impl UnifiedGitBackend {
         }
         Ok(())
     }
-
     async fn download_and_install(
         &self,
         ctx: &InstallContext,
