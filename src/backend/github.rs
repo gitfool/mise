@@ -3099,7 +3099,15 @@ impl UnifiedGitBackend {
         let artifact_file = opts
             .artifact_file_for_target(&target)
             .map(|pattern| template_string_for_target(&pattern, tv, &target));
-        let file_path = actions::install_file(&file_path, artifact_file.as_deref())?;
+        let (file_path, provenance) = self
+            .verify_workflow_attestations(ctx, tv, opts, &file_path, artifact_file.as_deref())
+            .await?;
+        if let Some(provenance) = provenance
+            && let Some(platform) = tv.lock_platforms.get_mut(&self.get_platform_key())
+        {
+            platform.provenance = Some(provenance);
+            platform.github_attestations = None;
+        }
         install_artifact(
             tv,
             &file_path,
@@ -3111,6 +3119,106 @@ impl UnifiedGitBackend {
             self.create_symlink_bin_dir(tv, bins)?;
         }
         Ok(())
+    }
+    /// Verifies the GitHub artifact attestations of a workflow artifact, as a
+    /// release asset's are. A publisher attests either the artifact itself, as
+    /// `actions/upload-artifact` uploads it, or the file it built before the
+    /// upload zipped it, so the download and then the file mise installs from
+    /// it are looked up. A repository that attests neither installs unchecked,
+    /// unless the lockfile or `attestations_since` requires attestations.
+    /// Returns the file to install from the download, with the provenance.
+    async fn verify_workflow_attestations(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        opts: &GitBackendOptions<'_>,
+        download: &std::path::Path,
+        artifact_file: Option<&str>,
+    ) -> Result<(std::path::PathBuf, Option<ProvenanceType>)> {
+        let settings = Settings::get();
+        let api_url = opts.api_url();
+        let locked = tv
+            .lock_platforms
+            .get(&self.get_platform_key())
+            .and_then(|platform| platform.provenance.clone());
+        let expected = expected_install_provenance(locked, self.required_provenance(tv, opts)?);
+        if let Some(expected) = &expected
+            && !expected.is_github_attestations()
+        {
+            bail!(
+                "{expected} provenance is required for {tv}, but workflow artifacts are only \
+                 checked for GitHub artifact attestations"
+            );
+        }
+        let enabled = settings.github_attestations
+            && settings.github.github_attestations
+            && opts.github_attestations()
+            && attestations_supported(&api_url);
+        if !enabled {
+            if expected.is_some() {
+                return Err(github_attestations_disabled_for_tool_error(tv));
+            }
+            return Ok((actions::install_file(download, artifact_file)?, None));
+        }
+        let strict = expected.is_some() || settings.provenance_api_failures_fatal;
+        // The download first: taking the file to install out of it can rename it.
+        let download_attested = self
+            .workflow_attestation_found(ctx, tv, download, &api_url, strict)
+            .await?;
+        let installed = actions::install_file(download, artifact_file)?;
+        let attested = download_attested
+            || (installed.as_path() != download
+                && self
+                    .workflow_attestation_found(ctx, tv, &installed, &api_url, strict)
+                    .await?);
+        if attested {
+            return Ok((installed, Some(ProvenanceType::GithubAttestations)));
+        }
+        if let Some(expected) = expected {
+            bail!(
+                "{expected} provenance is required for {tv}, but its workflow artifact has no \
+                 GitHub artifact attestations. This may indicate a downgrade attack."
+            );
+        }
+        debug!("no GitHub artifact attestations for {tv}");
+        Ok((installed, None))
+    }
+
+    /// Whether `file` has GitHub artifact attestations that verify. Attestations
+    /// that fail to verify are an error. When the attestations API fails, that
+    /// counts as none found unless `strict`. Asked of GitHub itself:
+    /// mise-versions mirrors the attestations of releases, not of workflow
+    /// artifacts, and answers that an artifact has none.
+    async fn workflow_attestation_found(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        file: &std::path::Path,
+        api_url: &str,
+        strict: bool,
+    ) -> Result<bool> {
+        use crate::github::sigstore::{AttestationError, is_api_failure, verify_attestation};
+        ctx.pr
+            .set_message("verify GitHub artifact attestations".to_string());
+        let repo = self.repo();
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| eyre::eyre!("invalid repo format: {repo}"))?;
+        match verify_attestation(file, owner, name, &[], None, Some(api_url), false).await {
+            Ok(true) => {
+                ctx.pr
+                    .set_message("✓ GitHub artifact attestations verified".to_string());
+                debug!("GitHub artifact attestations verified for {tv}");
+                Ok(true)
+            }
+            Ok(false) => bail!("GitHub artifact attestations verification failed for {tv}"),
+            Err(AttestationError::NoAttestations) => Ok(false),
+            Err(e) if is_api_failure(&e) && !strict => {
+                warn!("GitHub artifact attestations API failed for {tv}, skipping: {e}");
+                Ok(false)
+            }
+            Err(e) => bail!("GitHub artifact attestations verification error for {tv}: {e}"),
+        }
     }
     async fn download_and_install(
         &self,
