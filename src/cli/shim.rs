@@ -199,9 +199,12 @@ fn invoked_shim_path() -> PathBuf {
             .map(|path| path.into_owned())
             .unwrap_or(argv0);
     }
-    which::which(&argv0)
+    // A bare argv0 (e.g. `npx` from Node's `execFile`) can name a different file on PATH, such as
+    // the tool's own `npx.cmd`, which would then be skipped as this shim. `current_exe` is the
+    // file that actually ran, and for a symlink or hardlink shim it is the link, not mise.exe.
+    std::env::current_exe()
         .ok()
-        .or_else(|| std::env::current_exe().ok())
+        .or_else(|| which::which(&argv0).ok())
         .unwrap_or(argv0)
 }
 

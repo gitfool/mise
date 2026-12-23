@@ -308,4 +308,97 @@ mise x -- mytool %*
             $env:PATH = $previousPath
         }
     }
+
+    It 'hardlink shim started by bare name skips only itself, not the tool ahead of it on PATH' {
+        # Node's execFile and Python's subprocess start a program found on PATH with the bare name
+        # as argv0. CreateProcess only tries .com and .exe, so `npx` lands on the shim even when
+        # node's own npx.cmd comes first on PATH, as `mise activate` puts it. The shim used to
+        # search PATH for its argv0, found that npx.cmd, took it for itself and skipped it as the
+        # tool.
+        if (-not ('MiseBareArgv0' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MiseBareArgv0 {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Startup {
+        public int size;
+        public string reserved, desktop, title;
+        public uint x, y, width, height, columns, rows, fill, flags;
+        public ushort show, reservedSize;
+        public IntPtr reservedPointer, input, output, error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Child { public IntPtr process, thread; public int pid, tid; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string application, StringBuilder command, IntPtr a, IntPtr t,
+        bool inherit, uint flags, IntPtr env, string cwd, ref Startup startup, out Child child);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    // Starts `program` with `commandLine` as given, so argv0 is whatever the command line says.
+    public static int Run(string program, string commandLine, string cwd, string outputPath) {
+        using (var output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite)) {
+            IntPtr handle = output.SafeFileHandle.DangerousGetHandle();
+            if (!SetHandleInformation(handle, 1, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            var startup = new Startup { size = Marshal.SizeOf(typeof(Startup)), flags = 0x100, output = handle, error = handle };
+            Child child;
+            if (!CreateProcessW(program, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, true, 0,
+                IntPtr.Zero, cwd, ref startup, out child))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                if (WaitForSingleObject(child.process, 120000) != 0) {
+                    TerminateProcess(child.process, 1);
+                    throw new TimeoutException(commandLine);
+                }
+                uint code;
+                GetExitCodeProcess(child.process, out code);
+                return (int)code;
+            } finally {
+                CloseHandle(child.thread);
+                CloseHandle(child.process);
+            }
+        }
+    }
+}
+'@
+        }
+
+        $nodeDir = Join-Path $TestDrive "bare-argv0-node"
+        New-Item -ItemType Directory -Path $nodeDir -Force | Out-Null
+        "@echo off`r`nif defined __MISE_SHIM_PATH echo SHIM_PATH_LEAKED`r`necho REAL_TOOL_OUTPUT" |
+            Out-File -FilePath (Join-Path $nodeDir "npx.cmd") -Encoding ascii -NoNewline
+        $config = Join-Path $TestDrive "mise.toml"
+        "[tools]`nnode = { path = '$($nodeDir.Replace('\', '/'))' }" |
+            Out-File -FilePath $config -Encoding utf8NoBOM
+
+        $customShimPath = Join-Path $TestDrive "bare-argv0-shims"
+        New-Item -ItemType Directory -Path $customShimPath -Force | Out-Null
+        $localMisePath = Join-Path $customShimPath "mise.exe"
+        Copy-Item (Join-Path $PSScriptRoot "..\target\debug\mise.exe") $localMisePath
+        $shim = Join-Path $customShimPath "npx.exe"
+        New-Item -ItemType HardLink -Path $shim -Target $localMisePath | Out-Null
+        $outputPath = Join-Path $TestDrive "bare-argv0.out"
+
+        $previousPath = $env:PATH
+        try {
+            $env:PATH = "$nodeDir;$customShimPath;$env:PATH"
+
+            $code = [MiseBareArgv0]::Run($shim, "npx", (Get-Location).ProviderPath, $outputPath)
+            $result = Get-Content $outputPath
+
+            $code | Should -Be 0 -Because ($result -join "`n")
+            $result | Should -Contain "REAL_TOOL_OUTPUT"
+            $result | Should -Not -Contain "SHIM_PATH_LEAKED"
+        } finally {
+            $env:PATH = $previousPath
+            Remove-Item $config -ErrorAction SilentlyContinue
+        }
+    }
 }
