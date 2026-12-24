@@ -5835,7 +5835,9 @@
             "tsz",
             "sz",
             "rar",
+            "dmg",
             "msi",
+            "pkg",
             "raw"
           ]
         },
@@ -6317,7 +6319,9 @@
             "tsz",
             "sz",
             "rar",
+            "dmg",
             "msi",
+            "pkg",
             "raw"
           ]
         },
@@ -6975,7 +6979,9 @@
             "tsz",
             "sz",
             "rar",
+            "dmg",
             "msi",
+            "pkg",
             "raw"
           ]
         },

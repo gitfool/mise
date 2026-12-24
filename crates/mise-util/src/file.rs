@@ -3432,9 +3432,17 @@ pub enum ExtractionFormat {
     Sz,
     #[strum(serialize = "rar")]
     Rar,
+    /// A macOS disk image: what its volume holds, copied out of it. Only on
+    /// macOS, which mounts it.
+    #[strum(serialize = "dmg")]
+    Dmg,
     /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
     #[strum(serialize = "msi")]
     Msi,
+    /// A macOS installer package, expanded with `pkgutil --expand-full`. Only
+    /// on macOS.
+    #[strum(serialize = "pkg")]
+    Pkg,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -3507,7 +3515,9 @@ impl ExtractionFormat {
                 ExtractionFormat::Zip
                     | ExtractionFormat::SevenZip
                     | ExtractionFormat::Rar
+                    | ExtractionFormat::Dmg
                     | ExtractionFormat::Msi
+                    | ExtractionFormat::Pkg
             )
     }
 
@@ -3579,6 +3589,9 @@ pub fn extract_archive(
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
         ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            un_macos_package(archive, dest, format, opts)
+        }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3590,6 +3603,55 @@ pub fn extract_archive(
         }
         ExtractionFormat::Rar => bail!("rar format not supported"),
     }
+}
+
+/// Unpacks a disk image or installer package with the macOS tools that read
+/// them. Neither lays its files out below a directory that stripping could
+/// remove, so `strip_components` is refused rather than ignored.
+fn un_macos_package(
+    archive: &Path,
+    dest: &Path,
+    format: ExtractionFormat,
+    opts: &ExtractOptions,
+) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!("a .{format} file can only be unpacked on macOS");
+    }
+    if opts.strip_components > 0 {
+        bail!("strip_components is not supported for .{format} files");
+    }
+    match format {
+        ExtractionFormat::Dmg => {
+            un_dmg(archive, dest, opts.pr)?;
+            remove_absolute_root_links(dest)
+        }
+        _ => {
+            // pkgutil creates the directory and refuses one that exists.
+            if dest.exists() {
+                fs::remove_dir(dest).wrap_err_with(|| {
+                    format!("{} must be empty to expand a .pkg into", display_path(dest))
+                })?;
+            }
+            un_pkg(archive, dest)
+        }
+    }
+}
+
+/// Removes the links at the root of an unpacked disk image that point to an
+/// absolute path, such as the `Applications` link that a user drags the app
+/// onto. They are no part of the tool, and a link that leads out of the
+/// install is refused by the steps that link and rename its files.
+fn remove_absolute_root_links(dest: &Path) -> Result<()> {
+    for entry in fs::read_dir(dest)? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path)?.file_type().is_symlink()
+            && fs::read_link(&path)?.is_absolute()
+        {
+            debug!("removing the disk image's link {}", display_path(&path));
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn untar(
@@ -4154,7 +4216,9 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::Zip => bail!("zip format not supported"),
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
-        ExtractionFormat::Msi => bail!("msi format not supported"),
+        ExtractionFormat::Dmg | ExtractionFormat::Msi | ExtractionFormat::Pkg => {
+            bail!("{format} format not supported")
+        }
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -5564,6 +5628,11 @@ pub fn inspect_7z_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
 
 /// Determines if strip_components=1 should be applied based on archive structure
 pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Result<bool> {
+    // Reading their contents takes mounting or expanding them, and neither
+    // lays its files out below one directory.
+    if matches!(format, ExtractionFormat::Dmg | ExtractionFormat::Pkg) {
+        return Ok(false);
+    }
     let top_level_entries = match format {
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
@@ -5631,8 +5700,8 @@ pub fn archive_content_files(
         ExtractionFormat::SevenZip => {
             bail!("content-level SLSA verification does not support 7z archives")
         }
-        ExtractionFormat::Msi => {
-            bail!("content-level SLSA verification does not support msi packages")
+        ExtractionFormat::Dmg | ExtractionFormat::Msi | ExtractionFormat::Pkg => {
+            bail!("content-level SLSA verification does not support {format} packages")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz

@@ -154,6 +154,95 @@ fn test_unsupported_extraction_formats_are_classified() {
 }
 
 #[test]
+fn test_macos_packages_are_archives_that_are_not_stripped() {
+    assert_eq!(
+        ExtractionFormat::from_file_name("tool-1.0.0.dmg"),
+        ExtractionFormat::Dmg
+    );
+    assert_eq!(
+        ExtractionFormat::from_file_name("tool-1.0.0.pkg"),
+        ExtractionFormat::Pkg
+    );
+    assert_eq!(
+        ExtractionFormat::from_ext("dmg"),
+        Some(ExtractionFormat::Dmg)
+    );
+    assert_eq!(
+        ExtractionFormat::from_ext("pkg"),
+        Some(ExtractionFormat::Pkg)
+    );
+    for format in [ExtractionFormat::Dmg, ExtractionFormat::Pkg] {
+        assert!(format.is_archive());
+        assert!(!format.is_compressed_file());
+        // Answered without opening the file, which takes the macOS tools.
+        let missing = Path::new("does-not-exist.dmg");
+        assert!(!should_strip_components(missing, format).unwrap());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn test_macos_packages_are_only_unpacked_on_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, format) in [
+        ("tool-1.0.0.dmg", ExtractionFormat::Dmg),
+        ("tool-1.0.0.pkg", ExtractionFormat::Pkg),
+    ] {
+        let archive = dir.path().join(name);
+        fs::write(&archive, b"x").unwrap();
+        let err = extract_archive(
+            &archive,
+            &dir.path().join("out"),
+            format,
+            &ExtractOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("can only be unpacked on macOS"),
+            "{err:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_disk_image_loses_only_its_links_to_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("Tool.app");
+    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::os::unix::fs::symlink("/Applications", dir.path().join("Applications")).unwrap();
+    std::os::unix::fs::symlink("Tool.app", dir.path().join("Tool")).unwrap();
+    remove_absolute_root_links(dir.path()).unwrap();
+    assert!(!dir.path().join("Applications").is_symlink());
+    assert!(dir.path().join("Tool").is_symlink());
+    assert!(app.join("Contents/MacOS").is_dir());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_macos_packages_refuse_strip_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool-1.0.0.dmg");
+    fs::write(&archive, b"x").unwrap();
+    let opts = ExtractOptions {
+        strip_components: 1,
+        ..Default::default()
+    };
+    let err = extract_archive(
+        &archive,
+        &dir.path().join("out"),
+        ExtractionFormat::Dmg,
+        &opts,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("strip_components is not supported"),
+        "{err:#}"
+    );
+}
+
+#[test]
 fn test_extraction_format_extension_uses_canonical_display() {
     for (format, expected) in [
         (ExtractionFormat::TarGz, Some("tar.gz")),
