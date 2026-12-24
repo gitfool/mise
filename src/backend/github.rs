@@ -1144,6 +1144,32 @@ fn is_slsa_format_issue(e: &crate::github::sigstore::AttestationError) -> bool {
     }
 }
 
+/// The file name an install of `tr` gives the download of `url`, when `url` is
+/// a workflow artifact that mise.lock records: the artifact's name. `mise lock`
+/// names its download so, as the format and binary names follow from it. `None`
+/// for any other download.
+pub(crate) async fn locked_workflow_artifact_name(
+    tr: &ToolRequest,
+    url: &str,
+) -> Result<Option<String>> {
+    if tr.ba().backend_type() != BackendType::Github {
+        return Ok(None);
+    }
+    let raw_opts = tr.options();
+    let opts = GitBackendOptions::new(&raw_opts, DEFAULT_GITHUB_API_BASE_URL);
+    if opts.workflow().is_none() {
+        return Ok(None);
+    }
+    let api_url = opts.api_url();
+    let repo = tr.ba().tool_name();
+    let Some(id) = actions::locked_artifact_id(url, &api_url, &repo) else {
+        return Ok(None);
+    };
+    let artifact = github::actions::get_artifact(&api_url, &repo, id).await?;
+    ensure_plain_asset_name(&artifact.name)?;
+    Ok(Some(artifact.name))
+}
+
 /// Returns install-time-only option keys for GitHub/GitLab backend.
 pub(crate) fn install_time_option_keys() -> Vec<String> {
     vec![
@@ -2023,6 +2049,18 @@ impl Backend for UnifiedGitBackend {
         let opts = self.options(&raw_opts);
         let mut tv = tv.clone();
         tv.install_path = Some(dest.to_path_buf());
+        // A workflow artifact is unzipped first, as `install_workflow_artifact`
+        // does after its download.
+        let main = match opts.workflow() {
+            Some(_) => {
+                let artifact_file = opts
+                    .artifact_file_for_target(target)
+                    .map(|pattern| template_string_for_target(&pattern, &tv, target));
+                actions::install_file(main, artifact_file.as_deref())?
+            }
+            None => main.clone(),
+        };
+        let main = &main;
         // The steps `download_and_install` and
         // `download_verify_and_install_additional_asset` take after their
         // downloads, in the same order.

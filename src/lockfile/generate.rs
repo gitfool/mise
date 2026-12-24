@@ -2737,10 +2737,14 @@ pub(crate) async fn download_locked_artifacts(
             );
         };
         // Each in a directory of its own, so that two artifacts of the same
-        // name do not overwrite each other.
-        let mut path = dir.join(index.to_string()).join(
-            crate::backend::static_helpers::get_filename_from_url(&recorded),
-        );
+        // name do not overwrite each other. A workflow artifact's URL ends in
+        // `zip` whatever it holds, and its install names it after the artifact.
+        let name =
+            match crate::backend::github::locked_workflow_artifact_name(tr, &recorded).await? {
+                Some(name) => name,
+                None => crate::backend::static_helpers::get_filename_from_url(&recorded),
+            };
+        let mut path = dir.join(index.to_string()).join(name);
         crate::file::create_dir_all(path.parent().unwrap())?;
         let mut effective = None;
         match local_artifact(Some(tr), &url)? {
