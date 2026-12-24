@@ -4419,7 +4419,7 @@ impl AquaBackend {
 
     fn effective_extraction_format(pkg: &AquaPackage, format: &str) -> Result<ExtractionFormat> {
         let extraction_format = ExtractionFormat::from_ext(format);
-        if extraction_format.is_none() && !matches!(format, "" | "dmg" | "pkg") {
+        if extraction_format.is_none() && !format.is_empty() {
             bail!("unsupported aqua package format: {format}");
         }
         let extraction_format = extraction_format.unwrap_or(ExtractionFormat::Raw);
@@ -4512,10 +4512,16 @@ impl AquaBackend {
             }
             file::copy(tarball_path, first_bin_path)?;
             make_executable = true;
-        } else if format == "dmg" {
-            file::un_dmg(tarball_path, &install_path, extract_opts.pr)?;
-        } else if format == "pkg" {
-            file::un_pkg(tarball_path, &install_path)?;
+        } else if matches!(
+            extraction_format,
+            ExtractionFormat::Dmg | ExtractionFormat::Pkg
+        ) {
+            file::extract_archive(
+                tarball_path,
+                &install_path,
+                extraction_format,
+                &extract_opts,
+            )?;
         } else if extraction_format.is_compressed_file() {
             file::decompress_file(tarball_path, first_bin_path, extraction_format)?;
             make_executable = true;

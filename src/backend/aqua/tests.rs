@@ -664,6 +664,8 @@ fn test_effective_extraction_format_accepts_unsupported_aqua_formats() {
         ("tsz", ExtractionFormat::TarSz),
         ("sz", ExtractionFormat::Sz),
         ("rar", ExtractionFormat::Rar),
+        ("dmg", ExtractionFormat::Dmg),
+        ("pkg", ExtractionFormat::Pkg),
     ] {
         assert_eq!(
             AquaBackend::effective_extraction_format(&pkg, format).unwrap(),

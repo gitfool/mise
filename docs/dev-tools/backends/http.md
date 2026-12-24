@@ -585,6 +585,32 @@ The `github` and `aqua` backends unpack an `.msi` the same way when one is
 selected explicitly, with `asset_pattern` or an aqua package's `format: msi`.
 Automatic asset selection still never picks an `.msi`.
 
+### macOS disk images and installer packages {#dmg}
+
+On macOS, mise unpacks a `.dmg` disk image by mounting it and copying what its
+volume holds, and a `.pkg` installer package with `pkgutil --expand-full`. It
+does not run the installer, so a package's scripts do not run and nothing is
+written outside the install directory. A disk image's link to `/Applications`,
+which is there for dragging the app onto, is left out.
+
+An app comes out as a bundle such as `my-tool.app`, with its executable in
+`Contents/MacOS`. Set `bin_path` to the directory that holds the executable:
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+url = "https://example.com/releases/my-tool-1.0.0.dmg"
+bin_path = "my-tool.app/Contents/MacOS"
+```
+
+A package's files sit under a `Payload` directory. To see where, install once
+and look in the directory that `mise where http:my-tool` prints.
+
+Unpacking either needs macOS: on Linux and Windows the install fails.
+`strip_components` is refused for them. The `github`, `gitlab`, `forgejo`,
+`s3` and `aqua` backends unpack them the same way. Automatic asset selection
+never picks a `.dmg` or `.pkg`; choose one with `asset_pattern` or `url`.
+
 ### `bin_path` {#bin-path}
 
 The directory, relative to the install directory, that holds the executables,
